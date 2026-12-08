@@ -22,36 +22,63 @@ WGC_FIRST_FRAME_TIMEOUT = 1.5
 # Wait a bounded moment for the handle instead of deciding the backend by skew.
 WGC_HWND_WAIT_TIMEOUT = 3.0
 WGC_HWND_POLL_INTERVAL = 0.05
+# On a machine where the WGC factory probe succeeds, do not give up the backend
+# because the handle was momentarily late. A silently dropped WGC costs every
+# remaining frame of the run, while waiting costs only the time until the
+# handle appears. This project pins ok-script precisely because this machine
+# can run WGC, so the bias is "keep WGC".
+# The retry count is finite on purpose: the task must never hang forever when
+# the window genuinely never appears.
+WGC_HWND_STICKY = True
+WGC_HWND_MAX_ROUNDS = 20
 
 
 def _wait_for_capture_hwnd(capture_method, hwnd):
-    """Block briefly until the target window has a usable handle.
+    """Block until the target window has a usable handle.
+
+    With ``WGC_HWND_STICKY`` the wait is retried instead of giving up, because a
+    late handle is a scheduling artefact, not evidence that WGC cannot run here.
+    The caller still passes ``hwnd=None`` when there is no window at all, and
+    the surrounding run timeout still bounds total time.
 
     Args:
         capture_method: Candidate WGC capture method bound to ``hwnd``.
         hwnd: The ``HwndWindow`` whose handle WGC needs.
 
     Returns:
-        True when a usable handle is available; False on timeout.
+        True when a usable handle is available; False only when not sticky and
+        the timeout elapsed.
     """
     if hwnd is None:
         return True
-    deadline = time.monotonic() + WGC_HWND_WAIT_TIMEOUT
-    waiting_logged = False
+    attempt = 0
     while True:
-        if capture_method.get_capture_hwnd():
-            if waiting_logged:
-                logger.info('WGC target window handle became available')
-            return True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        attempt += 1
+        deadline = time.monotonic() + WGC_HWND_WAIT_TIMEOUT
+        waiting_logged = False
+        while True:
+            if capture_method.get_capture_hwnd():
+                if waiting_logged:
+                    logger.info('WGC target window handle became available')
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not waiting_logged:
+                logger.info('WGC waiting for target window handle')
+                waiting_logged = True
+            time.sleep(min(WGC_HWND_POLL_INTERVAL, remaining))
+        if not WGC_HWND_STICKY or attempt >= WGC_HWND_MAX_ROUNDS:
             logger.warning(
-                f'WGC target window handle still unavailable after {WGC_HWND_WAIT_TIMEOUT}s: {hwnd}')
+                f'WGC target window handle still unavailable after '
+                f'{WGC_HWND_WAIT_TIMEOUT}s x {attempt} attempt(s): {hwnd}')
             return False
-        if not waiting_logged:
-            logger.info('WGC waiting for target window handle')
-            waiting_logged = True
-        time.sleep(min(WGC_HWND_POLL_INTERVAL, remaining))
+        # Sticky: the window may still be materialising. Log once per round and
+        # keep waiting rather than silently falling back to BitBlt.
+        logger.warning(
+            f'WGC target window handle unavailable after {WGC_HWND_WAIT_TIMEOUT}s '
+            f'(attempt {attempt}/{WGC_HWND_MAX_ROUNDS}); staying on WGC instead of '
+            f'falling back to BitBlt: {hwnd}')
 
 
 def update_capture_method(config, capture_method, hwnd, exit_event=None, selected_method=None):
