@@ -26,19 +26,35 @@ WINDOWS_BUILD_NUMBER = int(platform.version().split(".")[-1]) if sys.platform ==
 
 
 def windows_graphics_available():
-    logger.info(
-        f"check available WINDOWS_BUILD_NUMBER:{WINDOWS_BUILD_NUMBER} >= {WGC_NO_BORDER_MIN_BUILD} {WINDOWS_BUILD_NUMBER >= WGC_NO_BORDER_MIN_BUILD}")
-    if WINDOWS_BUILD_NUMBER >= WGC_NO_BORDER_MIN_BUILD:
-        try:
-            from ok.rotypes import idldsl
-            from ok.rotypes.roapi import GetActivationFactory
-            from ok.rotypes.Windows.Graphics.Capture import IGraphicsCaptureItemInterop
-            GetActivationFactory('Windows.Graphics.Capture.GraphicsCaptureItem').astype(
-                IGraphicsCaptureItemInterop)
-            return True
-        except Exception as e:
-            logger.error(f'check available failed: {e}', exception=e)
-            return False
+    """Report whether Windows.Graphics.Capture is actually usable here.
+
+    The upstream build-number gate (``>= 20348``) is wrong: that build number
+    only controls whether the OS can hide the capture border. Builds from
+    WGC_MIN_BUILD up can capture perfectly well with a visible border, so
+    rejecting them dropped every Windows 10 19041-20347 machine to BitBlt while
+    the UI still showed WGC selected.
+
+    Decide by probing for the activation factory instead - that is the only
+    thing that actually answers "can this machine capture". A missing factory
+    and an unsupported build both end up returning False, with a log line.
+
+    Pinned fork for ok-nte (see vendor/ok-script/README.md in that repo).
+    """
+    if WINDOWS_BUILD_NUMBER < WGC_MIN_BUILD:
+        logger.info(
+            f'check available WINDOWS_BUILD_NUMBER:{WINDOWS_BUILD_NUMBER} < {WGC_MIN_BUILD} False')
+        return False
+    logger.info(f'check available WINDOWS_BUILD_NUMBER:{WINDOWS_BUILD_NUMBER} >= {WGC_MIN_BUILD} True')
+    try:
+        from ok.rotypes import idldsl
+        from ok.rotypes.roapi import GetActivationFactory
+        from ok.rotypes.Windows.Graphics.Capture import IGraphicsCaptureItemInterop
+        GetActivationFactory('Windows.Graphics.Capture.GraphicsCaptureItem').astype(
+            IGraphicsCaptureItemInterop)
+        return True
+    except Exception as e:
+        logger.error(f'check available failed: {e}', exception=e)
+        return False
 
 
 def is_blank(image):
