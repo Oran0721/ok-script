@@ -692,6 +692,29 @@ def get_my_id_with_cwd():
     hashed_value = hashlib.md5(value_with_salt.encode()).hexdigest()
     return hashed_value[:8]
 
+
+def _filter_capture_methods(capture_methods, wgc_available):
+    """Split configured capture backends into usable and unavailable ones.
+
+    WGC variants are dropped when the platform cannot run Windows Graphics
+    Capture; everything else passes through untouched.
+
+    Args:
+        capture_methods: Configured backend names, in preference order.
+        wgc_available: Zero-argument callable reporting WGC availability.
+
+    Returns:
+        ``(available, removed)`` -- both in the original relative order.
+    """
+    available = []
+    removed = []
+    for method in capture_methods:
+        if method in ('WGC', 'WGC_HDR'):
+            (available if wgc_available() else removed).append(method)
+        else:
+            available.append(method)
+    return available, removed
+
 k = None
 
 
@@ -775,13 +798,20 @@ class OK:
             windows_config.setdefault('start_exe', True)
             windows_config.setdefault('start_method', default_start_method)
             capture_methods = windows_config.get('capture_method', [])
-            available_methods = []
-            for method in capture_methods:
-                if method in ('WGC', 'WGC_HDR'):
-                    if wgc_available():
-                        available_methods.append(method)
-                else:
-                    available_methods.append(method)
+            available_methods, removed_methods = _filter_capture_methods(
+                capture_methods, wgc_available)
+            # The filtered list used to be discarded, so a backend dropped for
+            # hardware/OS reasons stayed in the config and in the UI while a
+            # different backend actually ran. Write the effective list back and
+            # say why, so config, UI and log agree with real behaviour.
+            # See ok-script issue #143.
+            if removed_methods:
+                fallback = available_methods[0] if available_methods else '<none>'
+                logger.warning(
+                    f'capture method removed: {", ".join(removed_methods)} not available on this system '
+                    f'(Windows build {platform.version().split(".")[-1]}); '
+                    f'falling back to {fallback}')
+                windows_config['capture_method'] = available_methods
 
         register_basic(self.global_config, enable_blur=callable(config.get('blur_area')))
         register_launcher(self.global_config, pyappify)
