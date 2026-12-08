@@ -30,7 +30,14 @@ WGC_HWND_POLL_INTERVAL = 0.05
 # The retry count is finite on purpose: the task must never hang forever when
 # the window genuinely never appears.
 WGC_HWND_STICKY = True
-WGC_HWND_MAX_ROUNDS = 20
+WGC_HWND_MAX_ROUNDS = 60
+# Same reasoning for the two post-handle failures below. A start failure or a
+# missing first frame on a machine where the factory probe succeeds is almost
+# always transient (frame pool still warming up, target window being recreated
+# by the launcher). Retry instead of handing the run to BitBlt.
+WGC_STICKY_START_ROUNDS = 10
+WGC_STICKY_FIRST_FRAME_TIMEOUT = 3.0
+WGC_STICKY_RETRY_INTERVAL = 0.2
 
 
 def _wait_for_capture_hwnd(capture_method, hwnd):
@@ -153,8 +160,30 @@ def get_win_graphics_capture(capture_method, hwnd, exit_event, hdr=False):
             logger.debug('WGC first-frame probe deferred because capture is busy')
             return capture_method
 
-    # Only genuine startup failure, or an acquired probe that produced no
-    # frame, reaches this point.
+    # Startup failed, or the first-frame probe produced nothing. On a machine
+    # where WGC is known to work both are usually transient, so retry before
+    # giving the run to BitBlt. WGC_HWND_STICKY=False restores upstream
+    # behaviour (one attempt, then fall back).
+    if WGC_HWND_STICKY:
+        for round_index in range(1, WGC_STICKY_START_ROUNDS + 1):
+            logger.warning(
+                f'WGC start/first-frame failed (round {round_index}/{WGC_STICKY_START_ROUNDS}); '
+                f'retrying instead of falling back to BitBlt')
+            time.sleep(WGC_STICKY_RETRY_INTERVAL)
+            try:
+                retried_started = capture_method.start_or_stop()
+            except CaptureBusyException:
+                return capture_method
+            if retried_started:
+                try:
+                    if _capture_can_produce_frame(
+                            capture_method, WGC_STICKY_FIRST_FRAME_TIMEOUT):
+                        logger.info('WGC recovered on retry')
+                        return capture_method
+                except CaptureBusyException:
+                    return capture_method
+
+    # Only genuine, repeated startup failure reaches this point.
     if isinstance(capture_method, WindowsGraphicsCaptureMethod):
         capture_hwnd = capture_method.get_capture_hwnd()
         if capture_hwnd:

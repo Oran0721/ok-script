@@ -260,5 +260,79 @@ class TestWgcHwndReadiness(unittest.TestCase):
         self.assertAlmostEqual(capture_update.WGC_HWND_WAIT_TIMEOUT, clock.value)
 
 
+class FlakyWGC(FakeWGC):
+    """Fails the first ``fail_start`` starts, then succeeds."""
+
+    def __init__(self, fail_start=0, frames_after=0, **kwargs):
+        super().__init__(**kwargs)
+        self.fail_start = fail_start
+        self.frames_after = frames_after
+        self.frame_calls = 0
+
+    def start_or_stop(self):
+        self.started += 1
+        return self.started > self.fail_start
+
+    def get_frame_for_probe(self, timeout):
+        self.frame_calls += 1
+        if self.frame_calls <= self.frames_after:
+            return None
+        return object()
+
+
+class TestStickyRecovery(unittest.TestCase):
+    """Start failures and empty first frames are retried, not handed to BitBlt.
+
+    On a host whose factory probe succeeds both are transient: the frame pool is
+    still warming up, or the launcher is recreating the target window.
+    """
+
+    def _run(self, capture):
+        clock = FakeClock()
+
+        def get_capture(existing, target, hwnd, exit_event):
+            capture.bind(hwnd)
+            return capture
+
+        with patch.object(capture_update, 'windows_graphics_available', return_value=True), \
+                patch.object(capture_update, 'WindowsGraphicsCaptureMethod', type(capture)), \
+                patch.object(capture_update, 'get_capture', side_effect=get_capture), \
+                patch.object(capture_update.time, 'time', clock.time), \
+                patch.object(capture_update.time, 'monotonic', clock.monotonic), \
+                patch.object(capture_update.time, 'sleep', clock.sleep):
+            result = capture_update.get_win_graphics_capture(
+                None, FakeHwndWindow(hwnd=77), object())
+        return result, capture, clock
+
+    def test_transient_start_failure_is_retried_until_it_succeeds(self):
+        result, capture, clock = self._run(FlakyWGC(fail_start=3))
+
+        self.assertIs(capture, result)
+        capture.close.assert_not_called()
+        self.assertEqual(4, capture.started)
+
+    def test_empty_first_frame_is_retried_until_a_frame_arrives(self):
+        # First two start+probe rounds yield no frame, the third produces one.
+        result, capture, clock = self._run(FlakyWGC(frames_after=2))
+
+        self.assertIs(capture, result)
+        capture.close.assert_not_called()
+
+    def test_persistent_failure_eventually_falls_back(self):
+        result, capture, clock = self._run(FlakyWGC(fail_start=10 ** 9))
+
+        self.assertIsNone(result)
+        capture.close.assert_called_once()
+        # Bounded: it retried, but not forever.
+        self.assertLessEqual(capture.started, capture_update.WGC_STICKY_START_ROUNDS + 1)
+
+    def test_retry_can_be_disabled(self):
+        with patch.object(capture_update, 'WGC_HWND_STICKY', False):
+            result, capture, clock = self._run(FlakyWGC(fail_start=3))
+
+        self.assertIsNone(result)
+        self.assertEqual(1, capture.started)
+
+
 if __name__ == '__main__':
     unittest.main()
