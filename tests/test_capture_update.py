@@ -34,6 +34,15 @@ class FakeCapture:
         return 'FakeCapture'
 
 
+def _existing_window():
+    """A window that exists, for tests that should not exercise the wait path."""
+    window = Mock()
+    window.hwnd = 1
+    window.exists = True
+    window.hwnds = []
+    return window
+
+
 class TestCaptureUpdate(unittest.TestCase):
     def test_capture_can_produce_frame_retries_until_frame_arrives(self):
         clock = FakeClock()
@@ -79,7 +88,7 @@ class TestCaptureUpdate(unittest.TestCase):
                 patch.object(capture_update.time, 'time', clock.time), \
                 patch.object(capture_update.time, 'monotonic', clock.monotonic), \
                 patch.object(capture_update.time, 'sleep', clock.sleep):
-            self.assertIsNone(capture_update.get_win_graphics_capture(None, object(), object()))
+            self.assertIsNone(capture_update.get_win_graphics_capture(None, _existing_window(), object()))
 
         self.assertEqual(123, fake_wgc.last_start_failure_key)
         self.assertGreaterEqual(fake_wgc.last_start_failure_time, 0)
@@ -122,7 +131,7 @@ class TestCaptureUpdate(unittest.TestCase):
                 with patch.object(capture_update, 'windows_graphics_available', return_value=True), \
                         patch.object(capture_update, 'get_capture', side_effect=get_capture) as select:
                     result = capture_update.update_capture_method(
-                        {'capture_method': ['WGC', 'BitBlt']}, capture, object())
+                        {'capture_method': ['WGC', 'BitBlt']}, capture, _existing_window())
 
                 self.assertIs(capture, result)
                 self.assertEqual(1, select.call_count)
@@ -139,7 +148,7 @@ class TestCaptureUpdate(unittest.TestCase):
         with patch.object(capture_update, 'windows_graphics_available', return_value=True), \
                 patch.object(capture_update, 'get_capture', side_effect=[capture, fallback]):
             result = capture_update.update_capture_method(
-                {'capture_method': ['WGC', 'BitBlt']}, capture, object())
+                {'capture_method': ['WGC', 'BitBlt']}, capture, _existing_window())
 
         self.assertIs(fallback, result)
         self.assertEqual(123, capture.last_start_failure_key)
@@ -150,10 +159,11 @@ class TestCaptureUpdate(unittest.TestCase):
 class FakeHwndWindow:
     """Window stand-in that publishes its handle only after ``appear_after`` polls."""
 
-    def __init__(self, hwnd=4242, appear_after=0):
+    def __init__(self, hwnd=4242, appear_after=0, exists=True, hwnds=None):
         self._hwnd = hwnd
         self.appear_after = appear_after
-        self.exists = True
+        self.exists = exists
+        self.hwnds = hwnds or []
         self.polls = 0
 
     def next_hwnd(self):
@@ -258,6 +268,27 @@ class TestWgcHwndReadiness(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertAlmostEqual(capture_update.WGC_HWND_WAIT_TIMEOUT, clock.value)
+
+    def test_no_wait_when_the_window_does_not_exist_at_all(self):
+        # The game has not launched yet: waiting here would block the very task
+        # that starts it, so the wait must be skipped entirely.
+        window = FakeHwndWindow(hwnd=0, appear_after=0, exists=False)
+
+        result, capture, clock = self._run(window)
+
+        self.assertIsNone(result)
+        self.assertEqual(0, capture.started)
+        self.assertEqual([], clock.sleeps)
+        self.assertEqual(0, window.polls)
+
+    def test_waits_when_the_window_exists_but_handle_is_unpublished(self):
+        # The race worth waiting out: window is known, handle not published yet.
+        window = FakeHwndWindow(appear_after=4, exists=True)
+
+        result, capture, clock = self._run(window)
+
+        self.assertIs(capture, result)
+        self.assertTrue(clock.sleeps)
 
 
 class FlakyWGC(FakeWGC):

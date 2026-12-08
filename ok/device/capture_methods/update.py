@@ -40,24 +40,57 @@ WGC_STICKY_FIRST_FRAME_TIMEOUT = 3.0
 WGC_STICKY_RETRY_INTERVAL = 0.2
 
 
-def _wait_for_capture_hwnd(capture_method, hwnd):
-    """Block until the target window has a usable handle.
+def _window_handle_imminent(hwnd):
+    """Report whether a target window exists but its handle is not published yet.
 
-    With ``WGC_HWND_STICKY`` the wait is retried instead of giving up, because a
-    late handle is a scheduling artefact, not evidence that WGC cannot run here.
-    The caller still passes ``hwnd=None`` when there is no window at all, and
-    the surrounding run timeout still bounds total time.
+    ``HwndWindow`` resolves windows on a polling thread, so "window exists" and
+    "handle published" are momentarily different states -- that gap is the race
+    worth waiting out.
+
+    "Window does not exist at all" is a completely different state, and waiting
+    there is harmful: it blocks the task that is supposed to launch the game.
+    Distinguish them so the sticky wait only covers the race.
+
+    Args:
+        hwnd: The ``HwndWindow`` being resolved.
+
+    Returns:
+        True when the window is known to exist, so a handle is imminent.
+    """
+    if getattr(hwnd, 'hwnd', 0):
+        return True
+    if getattr(hwnd, 'exists', False):
+        return True
+    return False
+
+
+def _wait_for_capture_hwnd(capture_method, hwnd):
+    """Wait briefly for the target window handle.
+
+    A late handle is a scheduling artefact, not evidence that WGC cannot run, so
+    a handle that is about to appear is waited for instead of falling back to
+    BitBlt on the first timeout.
+
+    The wait must NOT engage while the target window simply does not exist yet:
+    the launcher has not started the game, or the game is still booting. In that
+    situation there is nothing to wait for, and blocking here would delay the
+    task that is supposed to start the game in the first place.
 
     Args:
         capture_method: Candidate WGC capture method bound to ``hwnd``.
         hwnd: The ``HwndWindow`` whose handle WGC needs.
 
     Returns:
-        True when a usable handle is available; False only when not sticky and
-        the timeout elapsed.
+        True when a handle is available or when there is nothing to wait for;
+        False when a handle was expected but never appeared.
     """
     if hwnd is None:
         return True
+    if not _window_handle_imminent(hwnd):
+        # No target window yet: let the caller fall through to its normal
+        # selection (which will pick WGC again once the window exists).
+        logger.debug('WGC handle wait skipped: target window does not exist yet')
+        return False
     attempt = 0
     while True:
         attempt += 1
