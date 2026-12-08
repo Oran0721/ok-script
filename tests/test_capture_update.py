@@ -8,6 +8,7 @@ from ok.task.exceptions import CaptureBusyException
 class FakeClock:
     def __init__(self):
         self.value = 0
+        self.sleeps = []
 
     def time(self):
         return self.value
@@ -16,6 +17,7 @@ class FakeClock:
         return self.value
 
     def sleep(self, seconds):
+        self.sleeps.append(seconds)
         self.value += seconds
 
 
@@ -143,6 +145,130 @@ class TestCaptureUpdate(unittest.TestCase):
         self.assertEqual(123, capture.last_start_failure_key)
         capture.close.assert_called_once()
         capture.get_frame_for_probe.assert_not_called()
+
+
+class FakeHwndWindow:
+    """Window stand-in that publishes its handle only after ``appear_after`` polls."""
+
+    def __init__(self, hwnd=4242, appear_after=0, exists=True):
+        self._hwnd = hwnd
+        self.appear_after = appear_after
+        self.exists = exists
+        self.polls = 0
+
+    def next_hwnd(self):
+        """Advance one poll and return the handle visible to WGC."""
+        self.polls += 1
+        return self._hwnd if self.polls > self.appear_after else 0
+
+
+class FakeWGC:
+    def __init__(self, first_frame=True):
+        self.last_start_failure_key = None
+        self.last_start_failure_time = 0
+        self.close = Mock()
+        self.started = 0
+        self.probed_hwnd = 0
+        self._first_frame = first_frame
+
+    def bind(self, hwnd_window):
+        self.hwnd_window = hwnd_window
+    def get_capture_hwnd(self):
+        hwnd = self.hwnd_window.next_hwnd()
+        if hwnd:
+            self.probed_hwnd = hwnd
+        return hwnd
+
+    def start_or_stop(self):
+        self.started += 1
+        return True
+
+    def get_frame_for_probe(self, timeout):
+        return object() if self._first_frame else None
+
+    def get_name(self):
+        return 'WGC'
+
+
+class TestWgcHwndReadiness(unittest.TestCase):
+    """The target handle arrives from another thread; WGC must wait for it.
+
+    A run that starts WGC before HwndWindow publishes the handle used to fall
+    back to BitBlt for its entire duration with only a stray warning in the log.
+    """
+
+    def _run(self, hwnd_window, first_frame=True):
+        clock = FakeClock()
+        capture = FakeWGC(first_frame=first_frame)
+
+        def get_capture(existing, target, hwnd, exit_event):
+            capture.bind(hwnd)
+            return capture
+
+        with patch.object(capture_update, 'windows_graphics_available', return_value=True), \
+                patch.object(capture_update, 'WindowsGraphicsCaptureMethod', type(capture)), \
+                patch.object(capture_update, 'get_capture', side_effect=get_capture), \
+                patch.object(capture_update.time, 'time', clock.time), \
+                patch.object(capture_update.time, 'monotonic', clock.monotonic), \
+                patch.object(capture_update.time, 'sleep', clock.sleep):
+            result = capture_update.get_win_graphics_capture(None, hwnd_window, object())
+        return result, capture, clock
+
+    def test_waits_for_late_handle_instead_of_dropping_to_bitblt(self):
+        # Handle shows up on the 5th poll, previously a guaranteed fallback.
+        result, capture, clock = self._run(FakeHwndWindow(appear_after=4))
+
+        self.assertIs(capture, result)
+        self.assertEqual(1, capture.started)
+        capture.close.assert_not_called()
+        self.assertGreaterEqual(capture.probed_hwnd, 1)
+        self.assertTrue(clock.sleeps)
+
+    def test_handle_available_immediately_starts_without_waiting(self):
+        result, capture, clock = self._run(FakeHwndWindow(hwnd=99))
+
+        self.assertIs(capture, result)
+        self.assertEqual(1, capture.started)
+        self.assertEqual(1, capture.hwnd_window.polls)
+        self.assertEqual([], clock.sleeps)
+
+    def test_missing_handle_times_out_and_releases_the_candidate(self):
+        result, capture, clock = self._run(FakeHwndWindow(appear_after=10 ** 9))
+
+        self.assertIsNone(result)
+        self.assertEqual(0, capture.started)
+        capture.close.assert_called_once()
+
+    def test_timeout_still_falls_back_to_bitblt(self):
+        hwnd_window = FakeHwndWindow(appear_after=10 ** 9)
+        clock = FakeClock()
+        capture = FakeWGC()
+        fallback = Mock()
+
+        def get_capture(existing, target, hwnd, exit_event):
+            if target is type(capture):
+                capture.bind(hwnd)
+                return capture
+            return fallback
+
+        with patch.object(capture_update, 'windows_graphics_available', return_value=True), \
+                patch.object(capture_update, 'WindowsGraphicsCaptureMethod', type(capture)), \
+                patch.object(capture_update, 'get_capture', side_effect=get_capture), \
+                patch.object(capture_update.time, 'time', clock.time), \
+                patch.object(capture_update.time, 'monotonic', clock.monotonic), \
+                patch.object(capture_update.time, 'sleep', clock.sleep):
+            result = capture_update.update_capture_method(
+                {'capture_method': ['WGC', 'BitBlt_RenderFull']}, None, hwnd_window)
+
+        self.assertIs(fallback, result)
+        self.assertEqual(0, capture.started)
+
+    def test_window_gone_before_timeout_does_not_start_wgc(self):
+        # HwndWindow reports no window at all: WGC must not be started on hwnd 0.
+        result, capture, clock = self._run(FakeHwndWindow(hwnd=0, appear_after=0, exists=False))
+
+        self.assertIsNone(result)
+        self.assertEqual(0, capture.started)
 
 
 if __name__ == '__main__':

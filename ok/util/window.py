@@ -26,19 +26,28 @@ WINDOWS_BUILD_NUMBER = int(platform.version().split(".")[-1]) if sys.platform ==
 
 
 def windows_graphics_available():
+    """Report whether Windows.Graphics.Capture can actually be used here.
+
+    Builds at or above WGC_NO_BORDER_MIN_BUILD can hide the capture border;
+    builds in [WGC_MIN_BUILD, WGC_NO_BORDER_MIN_BUILD) can still capture, only
+    with a visible border. Both cases are decided by probing for the activation
+    factory instead of trusting the build number, so an unavailable OS API and
+    an unsupported build report the same way. Older builds are rejected here.
+    """
     logger.info(
-        f"check available WINDOWS_BUILD_NUMBER:{WINDOWS_BUILD_NUMBER} >= {WGC_NO_BORDER_MIN_BUILD} {WINDOWS_BUILD_NUMBER >= WGC_NO_BORDER_MIN_BUILD}")
-    if WINDOWS_BUILD_NUMBER >= WGC_NO_BORDER_MIN_BUILD:
-        try:
-            from ok.rotypes import idldsl
-            from ok.rotypes.roapi import GetActivationFactory
-            from ok.rotypes.Windows.Graphics.Capture import IGraphicsCaptureItemInterop
-            GetActivationFactory('Windows.Graphics.Capture.GraphicsCaptureItem').astype(
-                IGraphicsCaptureItemInterop)
-            return True
-        except Exception as e:
-            logger.error(f'check available failed: {e}', exception=e)
-            return False
+        f"check available WINDOWS_BUILD_NUMBER:{WINDOWS_BUILD_NUMBER} >= {WGC_MIN_BUILD} {WINDOWS_BUILD_NUMBER >= WGC_MIN_BUILD}")
+    if WINDOWS_BUILD_NUMBER < WGC_MIN_BUILD:
+        return False
+    try:
+        from ok.rotypes import idldsl
+        from ok.rotypes.roapi import GetActivationFactory
+        from ok.rotypes.Windows.Graphics.Capture import IGraphicsCaptureItemInterop
+        GetActivationFactory('Windows.Graphics.Capture.GraphicsCaptureItem').astype(
+            IGraphicsCaptureItemInterop)
+        return True
+    except Exception as e:
+        logger.error(f'check available failed: {e}', exception=e)
+        return False
 
 
 def is_blank(image):

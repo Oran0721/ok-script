@@ -13,6 +13,45 @@ from ok.task.exceptions import CaptureBusyException
 logger = Logger.get_logger(__name__)
 
 WGC_FIRST_FRAME_TIMEOUT = 1.5
+# HwndWindow resolves the target window on its own 0.2s polling thread. Callers
+# that switch the capture target right after a window appears can reach WGC
+# before that thread has published the handle, which used to drop the whole run
+# to BitBlt permanently. Give the handle a bounded moment to show up.
+WGC_HWND_WAIT_TIMEOUT = 3.0
+WGC_HWND_POLL_INTERVAL = 0.05
+
+
+def _wait_for_capture_hwnd(capture_method, hwnd):
+    """Block briefly until the target window has a usable handle.
+
+    WGC cannot start without a handle, and the failure is not retried later in
+    the same run, so a few hundred milliseconds of skew against HwndWindow's
+    polling thread must not decide the capture backend for the entire session.
+
+    Args:
+        capture_method: Candidate WGC capture method owning ``hwnd_window``.
+        hwnd: The ``HwndWindow`` the capture method is bound to.
+
+    Returns:
+        True when a usable handle is available (or WGC no longer needs one
+        because the window is genuinely gone), False on timeout.
+    """
+    if hwnd is None:
+        return True
+    deadline = time.monotonic() + WGC_HWND_WAIT_TIMEOUT
+    waiting_logged = False
+    while True:
+        if capture_method.get_capture_hwnd():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                f'WGC target window handle still unavailable after {WGC_HWND_WAIT_TIMEOUT}s: {hwnd}')
+            return False
+        if not waiting_logged:
+            logger.info('WGC waiting for target window handle')
+            waiting_logged = True
+        time.sleep(min(WGC_HWND_POLL_INTERVAL, remaining))
 
 
 def update_capture_method(config, capture_method, hwnd, exit_event=None, selected_method=None):
@@ -60,6 +99,14 @@ def get_win_graphics_capture(capture_method, hwnd, exit_event, hdr=False):
         capture_method.close()
         capture_method = None
     capture_method = get_capture(capture_method, target_method, hwnd, exit_event)
+
+    # The target handle normally arrives from HwndWindow's polling thread. Wait
+    # for it before starting, otherwise WGC reports "no valid hwnd" and the run
+    # silently falls back to BitBlt for its whole duration.
+    if not _wait_for_capture_hwnd(capture_method, hwnd):
+        if isinstance(capture_method, WindowsGraphicsCaptureMethod):
+            capture_method.close()
+        return None
 
     try:
         started = capture_method.start_or_stop()
