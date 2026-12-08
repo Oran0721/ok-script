@@ -22,6 +22,11 @@ from ok.task.exceptions import CaptureBusyException
 logger = Logger.get_logger(__name__)
 
 WGC_FRAME_WAIT_TIMEOUT = 4.0
+# Upper bound on how long one window may be refused a WGC restart after a
+# failed start. Upstream used a hardcoded 5s, which is long enough to hold a
+# whole lock-screen child-session run on BitBlt after a single transient
+# failure. Short enough to stay a backoff, not a lockout.
+WGC_START_FAILURE_BACKOFF = 1.0
 
 
 class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
@@ -211,7 +216,9 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
                 self.close()
 
             failure_key = capture_hwnd
-            if self.frame_pool is None and self.last_start_failure_key == failure_key and time.time() - self.last_start_failure_time < 5:
+            if self.frame_pool is None and self.last_start_failure_key == failure_key and time.time() - self.last_start_failure_time < WGC_START_FAILURE_BACKOFF:
+                logger.debug(
+                    f'start_or_stop skipped by failure backoff ({WGC_START_FAILURE_BACKOFF}s) for hwnd {failure_key}')
                 return False
 
             if self.hwnd_window.exists and self.frame_pool is None:
